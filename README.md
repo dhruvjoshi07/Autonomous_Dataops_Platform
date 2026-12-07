@@ -102,3 +102,9 @@ On Windows, PySpark 3.5.1 uses Java 17 and Python 3.11. If the Spark process
 cannot find `HADOOP_HOME` or `winutils.exe`, set those variables before
 starting `engine/spark_stream.py`. The streaming checkpoint directory is
 ignored by Git.
+
+For Windows systems where Spark's Hadoop native libraries are incompatible,
+run the stream in the matching Spark Docker image. Set
+`SPARK_CHECKPOINT_LOCATION` to a mounted directory to keep checkpoints off the
+system drive. For example, mount `D:\ADP_Spark\checkpoints` at `/checkpoints`
+and set `SPARK_CHECKPOINT_LOCATION=file:///checkpoints/stream_orders`.

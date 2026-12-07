@@ -42,9 +42,12 @@ minio_endpoint = os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
 minio_access_key = os.getenv("MINIO_ACCESS_KEY", "admin")
 minio_secret_key = os.getenv("MINIO_SECRET_KEY", "password123")
 checkpoint_location = (
-    "file:///C:/temp/spark_checkpoints/stream_orders"
-    if os.name == "nt"
-    else "file:///tmp/spark_checkpoints/stream_orders"
+    os.getenv("SPARK_CHECKPOINT_LOCATION")
+    or (
+        "file:///C:/temp/spark_checkpoints/stream_orders"
+        if os.name == "nt"
+        else "file:///tmp/spark_checkpoints/stream_orders"
+    )
 )
 
 spark = (
