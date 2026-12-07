@@ -1,0 +1,11 @@
+venv/
+venv_wsl/
+__pycache__/
+*.pyc
+.env
+spark-warehouse/
+derby.log
+metastore_db/
+hadoop/
+checkpoints/
+java_opts.txt

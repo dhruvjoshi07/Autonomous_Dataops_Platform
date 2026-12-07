@@ -1,0 +1,58 @@
+networks:
+  dataops-net:
+    driver: bridge
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.1.1
+    container_name: dataops-kafka
+    networks:
+      - dataops-net
+    command:
+      - redpanda
+      - start
+      - --smp
+      - "1"
+      - --overprovisioned
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092,container://0.0.0.0:29092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092,container://host.docker.internal:29092
+    ports:
+      - "19092:19092"
+      - "29092:29092"
+
+  postgres:
+    image: pgvector/pgvector:pg15
+    container_name: dataops-postgres
+    networks:
+      - dataops-net
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: dataops
+    volumes:
+      - ./init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+    ports:
+      - "15432:5432"
+
+  redis:
+    image: redis:7-alpine
+    container_name: dataops-redis
+    networks:
+      - dataops-net
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: bitnamilegacy/minio:latest
+    container_name: dataops-minio
+    networks:
+      - dataops-net
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password123
+      MINIO_DEFAULT_BUCKETS: lakehouse
+    ports:
+      - "9000:9000"
+      - "9001:9001"
