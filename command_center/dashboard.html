@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Autonomous DataOps Command Center</title>
+  <style>
+    :root { color-scheme: dark; font-family: Segoe UI, sans-serif; background: #10151d; color: #e6edf3; }
+    body { margin: 0 auto; max-width: 1280px; padding: 28px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 20px; }
+    h1 { font-size: 24px; margin: 0; }
+    .muted { color: #93a4b7; font-size: 13px; }
+    .badge { border: 1px solid #405065; border-radius: 999px; padding: 7px 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin: 24px 0; }
+    .card, section { background: #18212c; border: 1px solid #293849; border-radius: 10px; padding: 16px; }
+    .value { font-size: 28px; font-weight: 650; margin: 8px 0; }
+    h2 { font-size: 16px; margin: 0 0 14px; }
+    .layout { display: grid; grid-template-columns: 1fr 2fr; gap: 14px; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li { border-top: 1px solid #293849; padding: 10px 0; overflow-wrap: anywhere; }
+    .event { display: grid; grid-template-columns: 100px 100px 1fr; gap: 10px; align-items: start; }
+    .success { color: #73d89a; } .failure { color: #ff8e8e; }
+    @media (max-width: 760px) { body { padding: 16px; } .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Autonomous DataOps Command Center</h1>
+      <div class="muted">Live pipeline, safety gate, and recovery telemetry</div>
+    </div>
+    <div id="connection" class="badge">Connecting…</div>
+  </header>
+  <div id="cards" class="grid"></div>
+  <div class="layout">
+    <section>
+      <h2>Redis streams</h2>
+      <ul id="streams"></ul>
+    </section>
+    <section>
+      <h2>Agent activity</h2>
+      <ul id="events"></ul>
+    </section>
+  </div>
+  <script>
+    const cards = document.getElementById("cards");
+    const streams = document.getElementById("streams");
+    const events = document.getElementById("events");
+    const connection = document.getElementById("connection");
+    const el = (tag, text, className) => {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    };
+    async function refresh() {
+      const [healthResponse, overviewResponse, eventResponse] = await Promise.all([
+        fetch("/api/health", { cache: "no-store" }),
+        fetch("/api/overview", { cache: "no-store" }),
+        fetch("/api/events", { cache: "no-store" })
+      ]);
+      if (!healthResponse.ok || !overviewResponse.ok || !eventResponse.ok) {
+        throw new Error("Command Center API unavailable");
+      }
+      const health = await healthResponse.json();
+      const overview = await overviewResponse.json();
+      const recent = await eventResponse.json();
+      connection.textContent = `Redis ${health.redis} · DB ${overview.database.status}`;
+      cards.replaceChildren();
+      for (const [label, value] of [
+        ["Resolved fixes", overview.database.resolved_fixes],
+        ["Telemetry events", overview.telemetry_events],
+        ["Human review queue", overview.streams.human_review_required.length],
+        ["Replay backlog", overview.streams.pending_replay.length]
+      ]) {
+        const card = el("div", "", "card");
+        card.append(el("div", label, "muted"), el("div", String(value), "value"));
+        cards.append(card);
+      }
+      streams.replaceChildren();
+      for (const [name, info] of Object.entries(overview.streams)) {
+        const groupText = info.groups.map(group => `${group.name}: ${group.pending} pending`).join(" · ");
+        const item = el("li", `${name} — ${info.length}${groupText ? ` · ${groupText}` : ""}`);
+        streams.append(item);
+      }
+      events.replaceChildren();
+      for (const event of recent.events.slice(0, 100)) addEvent(event, false);
+    }
+    function addEvent(event, prepend) {
+      const row = el("li", "");
+      const line = el("div", "");
+      line.className = "event";
+      line.append(
+        el("span", event.stage || event.node || "agent", "muted"),
+        el("span", event.status || (event.success === false ? "failed" : "running"), event.success === false ? "failure" : "success"),
+        el("span", `${event.fingerprint || ""}${event.confidence_score !== undefined ? ` · confidence ${Number(event.confidence_score).toFixed(2)}` : ""}${event.latency_ms !== undefined ? ` · ${event.latency_ms} ms` : ""}`)
+      );
+      row.append(line);
+      if (prepend) events.prepend(row); else events.append(row);
+      while (events.children.length > 100) events.lastElementChild.remove();
+    }
+    refresh().then(() => {
+      connection.textContent += " · stream connected";
+      const source = new EventSource("/api/events/stream");
+      source.onmessage = event => {
+        try { addEvent(JSON.parse(event.data), true); }
+        catch (_) { connection.textContent = "Telemetry parse error"; }
+      };
+      source.onerror = () => { connection.textContent = "Reconnecting to telemetry…"; };
+    }).catch(error => {
+      connection.textContent = error.message;
+      connection.className = "badge failure";
+    });
+    setInterval(() => refresh().catch(() => {
+      connection.textContent = "Command Center API unavailable";
+    }), 5000);
+  </script>
+</body>
+</html>

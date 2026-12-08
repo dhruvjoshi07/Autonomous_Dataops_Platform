@@ -31,17 +31,16 @@ def _parse_request(fields):
 
 
 def _publish(redis_client, fingerprint, stage, **details):
-    redis_client.publish(
-        TELEMETRY_CHANNEL,
-        json.dumps(
-            {
-                "fingerprint": fingerprint,
-                "stage": stage,
-                **details,
-            },
-            sort_keys=True,
-        ),
+    serialized = json.dumps(
+        {
+            "fingerprint": fingerprint,
+            "stage": stage,
+            **details,
+        },
+        sort_keys=True,
     )
+    redis_client.xadd(TELEMETRY_CHANNEL, {"data": serialized}, maxlen=1000)
+    redis_client.publish(TELEMETRY_CHANNEL, serialized)
 
 
 def process_message(

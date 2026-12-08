@@ -89,26 +89,64 @@ def process_message(
     )
 
     def publish_telemetry(event):
-        redis_client.publish(
-            TELEMETRY_CHANNEL,
+        serialized = json.dumps(
+            {
+                "fingerprint": fingerprint,
+                **event,
+            },
+            sort_keys=True,
+        )
+        redis_client.xadd(TELEMETRY_CHANNEL, {"data": serialized}, maxlen=1000)
+        redis_client.publish(TELEMETRY_CHANNEL, serialized)
+
+    try:
+        with heartbeat:
+            if workflow is None:
+                result = run_swarm(
+                    request,
+                    input_stream,
+                    telemetry=publish_telemetry,
+                )
+            else:
+                result = workflow(request, input_stream)
+    except Exception as exc:
+        failure = {
+            "fingerprint": fingerprint,
+            "status": "PHASE4_PROCESSING_FAILED",
+            "error_type": type(exc).__name__,
+            "input_stream": input_stream,
+        }
+        redis_client.xadd(
+            HUMAN_REVIEW_STREAM,
+            {
+                "fingerprint": fingerprint,
+                "request": json.dumps(failure, sort_keys=True),
+            },
+        )
+        publish_telemetry(
+            {
+                "stage": "processing_failed",
+                "success": False,
+                "error_type": type(exc).__name__,
+            }
+        )
+        redis_client.xack(input_stream, CONSUMER_GROUP, message_id)
+        released = lock_memory.release_dedup_lock(
+            fingerprint,
+            token=token,
+        )
+        print(
             json.dumps(
                 {
                     "fingerprint": fingerprint,
-                    **event,
+                    "status": "PHASE4_PROCESSING_FAILED",
+                    "error_type": type(exc).__name__,
+                    "lock_released": bool(released),
                 },
                 sort_keys=True,
-            ),
-        )
-
-    with heartbeat:
-        if workflow is None:
-            result = run_swarm(
-                request,
-                input_stream,
-                telemetry=publish_telemetry,
             )
-        else:
-            result = workflow(request, input_stream)
+        )
+        return "PHASE4_PROCESSING_FAILED"
 
     if result["status"] == "READY_FOR_SANDBOX":
         handoff_ttl = int(

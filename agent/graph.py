@@ -148,7 +148,7 @@ def _default_llm():
         raise RuntimeError("Set GOOGLE_API_KEY to run the Phase 4 Gemini worker")
     return GeminiModel(
         genai.Client(api_key=api_key),
-        model_name=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        model_name=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     )
 
 

@@ -39,8 +39,9 @@ class FakeRedis:
         self.streams = {}
         self.acked = []
         self.values = {}
+        self.published = []
 
-    def xadd(self, stream, fields):
+    def xadd(self, stream, fields, maxlen=None):
         self.streams.setdefault(stream, []).append(fields)
         return str(len(self.streams[stream]))
 
@@ -61,6 +62,9 @@ class FakeRedis:
     def xack(self, stream, group, message_id):
         self.acked.append((stream, group, message_id))
         return 1
+
+    def publish(self, channel, message):
+        self.published.append((channel, message))
 
 
 class AstValidatorTests(unittest.TestCase):
@@ -361,6 +365,45 @@ class GraphRoutingTests(unittest.TestCase):
         )
         self.assertEqual(status, "ESCALATE_HUMAN")
         self.assertNotIn("dlq_event", review_request)
+        self.assertEqual(
+            lock_memory.released,
+            (self.message["fingerprint"], self.message["lock_token"]),
+        )
+
+    def test_worker_routes_provider_error_to_review_without_exposing_message(self):
+        redis_client = FakeRedis()
+
+        class LockMemory:
+            def __init__(self):
+                self.released = None
+
+            def release_dedup_lock(self, fingerprint, token):
+                self.released = (fingerprint, token)
+                return True
+
+        lock_memory = LockMemory()
+
+        def failing_workflow(request, stream):
+            raise RuntimeError("provider response may contain sensitive details")
+
+        status = process_message(
+            redis_client,
+            "diagnostic_requests",
+            "1-0",
+            {"event": json.dumps(self.message)},
+            workflow=failing_workflow,
+            memory=lock_memory,
+        )
+        review_request = json.loads(
+            redis_client.streams[HUMAN_REVIEW_STREAM][0]["request"]
+        )
+        self.assertEqual(status, "PHASE4_PROCESSING_FAILED")
+        self.assertNotIn("sensitive details", json.dumps(review_request))
+        self.assertEqual(review_request["error_type"], "RuntimeError")
+        self.assertEqual(
+            redis_client.acked,
+            [("diagnostic_requests", "phase4-swarm", "1-0")],
+        )
         self.assertEqual(
             lock_memory.released,
             (self.message["fingerprint"], self.message["lock_token"]),

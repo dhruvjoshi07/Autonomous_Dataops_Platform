@@ -191,7 +191,7 @@ $env:GOOGLE_API_KEY = "<set locally; do not commit>"
 python -m agent.worker
 ```
 
-Set `GEMINI_MODEL` to override the default `gemini-2.5-flash`. Run the Phase 4
+Set `GEMINI_MODEL` to override the default `gemini-3.5-flash-lite`. Run the Phase 4
 tests with `python -m unittest discover -s tests -p test_phase4_swarm.py -v`.
 
 ## Phase 5: Isolated verification, GitOps, replay, and rollback
@@ -270,3 +270,25 @@ Run the combined unit suite with
 `python -m unittest discover -s tests -v`. Live Docker sandbox execution
 requires the digest-pinned image above; live GitHub PR creation requires local
 credentials and is intentionally not needed for unit tests.
+
+## Phase 6: Real-time Command Center
+
+The local Command Center serves a dependency-light dashboard and JSON APIs for
+pipeline health, Redis queue depths, consumer-group pending counts, pgvector
+resolved-fix totals, and recent agent events. Agent and sandbox workers append
+sanitized structured events to the bounded `telemetry:agent_events` Redis
+Stream and publish the same event on Redis Pub/Sub. The dashboard replays
+recent history and follows new events over Server-Sent Events.
+
+Start the Command Center from the repository root:
+
+```powershell
+& D:\ADP_Spark\venv_phase3\Scripts\Activate.ps1
+python -m command_center.server
+```
+
+Open <http://127.0.0.1:8765>. The service binds to loopback by default. Its
+read-only endpoints are `/api/health`, `/api/overview`, `/api/events`, and
+`/api/events/stream`. Override `COMMAND_CENTER_HOST` or
+`COMMAND_CENTER_PORT` only when intentionally changing the local bind
+configuration.

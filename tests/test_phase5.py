@@ -40,7 +40,7 @@ class FakeRedis:
         self.published = []
         self.markers = {}
 
-    def xadd(self, stream, fields):
+    def xadd(self, stream, fields, maxlen=None):
         self.added.append((stream, fields))
         return "1-0"
 
