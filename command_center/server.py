@@ -234,8 +234,16 @@ def create_server(host=None, port=None, redis_client=None, database_url=None):
     service = CommandCenterService(redis_client, database_url=database_url)
     return _Server(
         (
-            host or os.getenv("COMMAND_CENTER_HOST", "127.0.0.1"),
-            int(port or os.getenv("COMMAND_CENTER_PORT", "8765")),
+            (
+                host
+                if host is not None
+                else os.getenv("COMMAND_CENTER_HOST", "127.0.0.1")
+            ),
+            int(
+                port
+                if port is not None
+                else os.getenv("COMMAND_CENTER_PORT", "8765")
+            ),
         ),
         service,
     )
