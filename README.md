@@ -156,3 +156,39 @@ local defaults. The `pgvector` extension, `error_memory` table, and HNSW
 cosine index are verified on the existing PostgreSQL `pgvector/pgvector:pg15`
 service and are also created at coordinator startup. The init SQL does not
 need to be rerun on an existing data volume.
+
+## Phase 4: Safe patch authoring swarm
+
+The Phase 4 worker consumes the Phase 3 `diagnostic_requests` and
+`patch_reuse_requests` Redis Streams with consumer groups. Novel errors use
+Gemini (`GOOGLE_API_KEY`, optional `GEMINI_MODEL`) for constrained function
+authoring and confidence review. Known fixes bypass both LLM calls and go
+through the same deterministic AST and privacy checks. Only patches that pass
+those checks and score at least `0.80` are sent to
+`sandbox_verification_requests`. Unrecoverable corrupt JSON stays in the
+existing DLQ; exhausted retries go to `human_review_required` and release
+their Phase 3 lock using its owner token.
+
+The AST auditor enforces the target function signature, import/call
+allow-lists, PII logging and hardcoded-sample checks, and rejects silent broad
+exception handlers. Payload values and matching error-message values are
+masked before any LLM call; sandbox and human-review requests contain masked
+payloads only.
+
+Install the requirements in the Phase 3 D-drive environment and start the
+worker from the repository root:
+
+```powershell
+$env:TEMP = "D:\ADP_Spark\tmp"
+$env:TMP = "D:\ADP_Spark\tmp"
+$env:PIP_CACHE_DIR = "D:\ADP_Spark\pip-cache"
+$env:HF_HOME = "D:\ADP_Spark\huggingface"
+$env:TORCH_HOME = "D:\ADP_Spark\torch"
+& D:\ADP_Spark\venv_phase3\Scripts\Activate.ps1
+pip install -r requirements.txt
+$env:GOOGLE_API_KEY = "<set locally; do not commit>"
+python -m agent.worker
+```
+
+Set `GEMINI_MODEL` to override the default `gemini-2.5-flash`. Run the Phase 4
+tests with `python -m unittest discover -s tests -p test_phase4_swarm.py -v`.
