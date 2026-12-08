@@ -10,7 +10,8 @@ updates, and snapshot time travel.
 
 - Docker Desktop installed and running, with the `docker compose` command
   available.
-- Python 3.8–3.12 for the pinned PySpark 3.5.1 version.
+- Python 3.8–3.12 for PySpark 3.5.1. Phase 3 dependencies require Python 3.9
+  or newer.
 - Java 11 or 17. Spark 3.5.1 does not target Java 25; check with
   `java -version`.
 
@@ -108,3 +109,50 @@ run the stream in the matching Spark Docker image. Set
 `SPARK_CHECKPOINT_LOCATION` to a mounted directory to keep checkpoints off the
 system drive. For example, mount `D:\ADP_Spark\checkpoints` at `/checkpoints`
 and set `SPARK_CHECKPOINT_LOCATION=file:///checkpoints/stream_orders`.
+
+## Phase 3: DLQ deduplication and semantic error memory
+
+The DLQ coordinator consumes `dlq_events` and acquires a Redis
+`SET NX EX` lock per structural fingerprint for 300 seconds. Duplicate events
+are preserved in the `pending_replay` Redis Stream. For the first event, a
+known fix is routed to `patch_reuse_requests`; a novel error is routed to
+`diagnostic_requests`. The AI/patch-authoring worker and the downstream
+validated patch/replay worker are integration boundaries and are not included
+in this repository.
+
+The `DataOpsMemory` interface in `engine/memory.py` creates and queries
+PostgreSQL `dataops.error_memory` using cosine similarity. A match at or above
+`0.92` goes to the `patch_reuse_requests` Redis Stream for downstream
+validation/replay; novel errors go to `diagnostic_requests`. Resolved patches
+can be stored with `DataOpsMemory.save_resolved_fix(fingerprint, event,
+patch_code, pr_url)`. Embeddings use the local
+`sentence-transformers/all-MiniLM-L6-v2` model (384 dimensions). Fingerprints
+use error category, error type, and sorted raw-data field names, while the
+embedding summary excludes error messages and payload values.
+
+The lock token is included in diagnostic and patch-reuse requests. A
+downstream worker can release the lock after resolution using
+`DataOpsMemory.release_dedup_lock(fingerprint, token)`; a compare-and-delete
+script prevents it from releasing a newer owner's lock. Otherwise the lock
+expires after 300 seconds.
+
+To keep the large embedding-model dependencies and cache off `C:`, create a
+dedicated Phase 3 environment on `D:` and start the coordinator from the
+repository root:
+
+```powershell
+New-Item -ItemType Directory -Force D:\ADP_Spark | Out-Null
+py -3.11 -m venv D:\ADP_Spark\venv_phase3
+& D:\ADP_Spark\venv_phase3\Scripts\Activate.ps1
+$env:PIP_CACHE_DIR = "D:\ADP_Spark\pip-cache"
+$env:HF_HOME = "D:\ADP_Spark\huggingface"
+pip install -r requirements.txt
+python engine/dlq_coordinator.py
+```
+
+Set `CONTROL_DATABASE_URL`, `REDIS_URL`, `KAFKA_BOOTSTRAP_SERVERS`,
+`HF_HOME`, `TORCH_HOME`, or `SEMANTIC_SIMILARITY_THRESHOLD` to override the
+local defaults. The `pgvector` extension, `error_memory` table, and HNSW
+cosine index are verified on the existing PostgreSQL `pgvector/pgvector:pg15`
+service and are also created at coordinator startup. The init SQL does not
+need to be rerun on an existing data volume.
