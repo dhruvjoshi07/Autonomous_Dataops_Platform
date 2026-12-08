@@ -30,7 +30,7 @@ def process_and_validate_record(raw_json_str: str) -> dict:
         payload = json.loads(raw_json_str)
         if not isinstance(payload, dict):
             raise ValueError("Payload is not a JSON object")
-    except Exception as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         return {
             "is_valid": False,
             "dlq_payload": {
