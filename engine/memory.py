@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import threading
 import uuid
 
 import psycopg2
@@ -16,6 +17,13 @@ DEFAULT_LOCK_TTL_SECONDS = 300
 RELEASE_LOCK_SCRIPT = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+RENEW_LOCK_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
 return 0
 """
@@ -131,6 +139,26 @@ class DataOpsMemory:
         if released:
             self._owned_locks.pop(fingerprint, None)
         return released
+
+    def renew_dedup_lock(
+        self,
+        fingerprint,
+        token,
+        ttl_seconds=DEFAULT_LOCK_TTL_SECONDS,
+    ):
+        if not isinstance(token, str) or not token:
+            raise ValueError("A lock owner token is required")
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be greater than zero")
+        return bool(
+            self.redis_client.eval(
+                RENEW_LOCK_SCRIPT,
+                1,
+                f"lock:fp:{fingerprint}",
+                token,
+                int(ttl_seconds * 1000),
+            )
+        )
 
     def search_similar_fix(
         self,
@@ -287,3 +315,55 @@ class DataOpsMemory:
         connection = psycopg2.connect(self.database_url)
         register_vector(connection)
         return connection
+
+
+class LockHeartbeat:
+    def __init__(
+        self,
+        memory,
+        fingerprint,
+        token,
+        ttl_seconds=DEFAULT_LOCK_TTL_SECONDS,
+        interval_seconds=None,
+    ):
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be greater than zero")
+        self.memory = memory
+        self.fingerprint = fingerprint
+        self.token = token
+        self.ttl_seconds = ttl_seconds
+        self.interval_seconds = interval_seconds or max(1, ttl_seconds / 3)
+        if self.interval_seconds >= ttl_seconds:
+            raise ValueError("Heartbeat interval must be shorter than lock TTL")
+        self._stop = threading.Event()
+        self._thread = None
+        self._error = None
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self._stop.set()
+        self._thread.join()
+        if self._error is not None and exc_type is None:
+            raise RuntimeError("Lost ownership of the Phase 3 Redis lock") from self._error
+        return False
+
+    def _run(self):
+        while not self._stop.wait(self.interval_seconds):
+            try:
+                renewed = self.memory.renew_dedup_lock(
+                    self.fingerprint,
+                    self.token,
+                    ttl_seconds=self.ttl_seconds,
+                )
+                if not renewed:
+                    self._error = RuntimeError(
+                        "Redis lock owner token no longer matches"
+                    )
+                    self._stop.set()
+            except Exception as exc:
+                self._error = exc
+                self._stop.set()

@@ -38,10 +38,25 @@ class FakeRedis:
     def __init__(self):
         self.streams = {}
         self.acked = []
+        self.values = {}
 
     def xadd(self, stream, fields):
         self.streams.setdefault(stream, []).append(fields)
         return str(len(self.streams[stream]))
+
+    def set(self, key, value, nx, ex):
+        if nx and key in self.values:
+            return False
+        self.values[key] = value
+        return True
+
+    def eval(self, script, key_count, key, token, *args):
+        if self.values.get(key) != token:
+            return 0
+        if "PEXPIRE" in script:
+            return 1
+        del self.values[key]
+        return 1
 
     def xack(self, stream, group, message_id):
         self.acked.append((stream, group, message_id))

@@ -19,6 +19,13 @@ FORBIDDEN_CALLS = {
     "open",
     "__import__",
     "getattr",
+    "setattr",
+    "delattr",
+    "hasattr",
+    "vars",
+    "globals",
+    "locals",
+    "breakpoint",
 }
 PII_NAMES = {
     "email",
@@ -90,6 +97,20 @@ def _ends_with_error_raise(handler: ast.ExceptHandler) -> bool:
     )
 
 
+def _root_name(node: ast.AST) -> Optional[str]:
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _assigned_names(target: ast.AST) -> Iterable[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for item in target.elts:
+            yield from _assigned_names(item)
+
+
 def _load_sample_values(value: Any) -> Set[Any]:
     values: Set[Any] = set()
     if isinstance(value, dict):
@@ -104,9 +125,10 @@ def _load_sample_values(value: Any) -> Set[Any]:
 
 
 class _SafetyVisitor(ast.NodeVisitor):
-    def __init__(self):
+    def __init__(self, protected_globals=()):
         self.errors: List[str] = []
         self.pii_violations: List[str] = []
+        self.protected_globals = set(protected_globals)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -122,10 +144,15 @@ class _SafetyVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         name = None
+        root = _root_name(node.func)
+        if root in self.protected_globals:
+            self.errors.append(f"Call through protected global: {root}")
         if isinstance(node.func, ast.Name):
             name = node.func.id
         elif isinstance(node.func, ast.Attribute):
             name = node.func.attr
+            if name.startswith("__") or name.endswith("__"):
+                self.errors.append(f"Forbidden dunder attribute: {name}")
             if node.func.attr == "info":
                 if any(_contains_pii_reference(arg) for arg in node.args):
                     self.pii_violations.append(
@@ -141,6 +168,64 @@ class _SafetyVisitor(ast.NodeVisitor):
             self.pii_violations.append(
                 "print() must not receive raw data or PII fields"
             )
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr.startswith("__") or node.attr.endswith("__"):
+            self.errors.append(f"Forbidden dunder attribute: {node.attr}")
+        self.generic_visit(node)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        self.errors.append("Global declarations are forbidden in replacements")
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        self.errors.append("Nonlocal declarations are forbidden in replacements")
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if node.id.startswith("__") or node.id.endswith("__"):
+            self.errors.append(f"Forbidden dunder name: {node.id}")
+        if (
+            node.id in self.protected_globals
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ):
+            self.errors.append(f"Mutation of protected global: {node.id}")
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        root = _root_name(node.value)
+        if root in self.protected_globals:
+            for target in node.targets:
+                self.protected_globals.update(_assigned_names(target))
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        root = _root_name(node.value) if node.value is not None else None
+        if root in self.protected_globals:
+            self.protected_globals.update(_assigned_names(node.target))
+        self.generic_visit(node)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        root = _root_name(node.value)
+        if root in self.protected_globals:
+            self.protected_globals.update(_assigned_names(node.target))
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if (
+            isinstance(node.ctx, (ast.Store, ast.Del))
+            and _root_name(node.value) in self.protected_globals
+        ):
+            self.errors.append(
+                f"Mutation of protected global: {_root_name(node.value)}"
+            )
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        target = node.target
+        if (
+            _root_name(target) in self.protected_globals
+        ):
+            self.errors.append("Mutation of protected global")
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
@@ -187,6 +272,7 @@ def validate_replacement(
     proposed_code: str,
     function_name: str,
     sample_payload: Any = None,
+    protected_globals: Iterable[str] = (),
 ) -> Tuple[List[str], List[str], int]:
     errors: List[str] = []
     pii_violations: List[str] = []
@@ -203,7 +289,7 @@ def validate_replacement(
     if _signature(original_function) != _signature(candidate):
         errors.append("Replacement changes the target function signature")
 
-    visitor = _SafetyVisitor()
+    visitor = _SafetyVisitor(protected_globals)
     visitor.visit(candidate)
     errors.extend(visitor.errors)
     pii_violations.extend(visitor.pii_violations)

@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from contextlib import nullcontext
 import time
 
 from dotenv import load_dotenv
@@ -9,13 +10,14 @@ from redis.exceptions import ResponseError
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent.graph import initial_state, run_swarm
-from engine.memory import DataOpsMemory
+from engine.memory import DataOpsMemory, LockHeartbeat
 
 
 INPUT_STREAMS = ("diagnostic_requests", "patch_reuse_requests")
 SANDBOX_STREAM = "sandbox_verification_requests"
 HUMAN_REVIEW_STREAM = "human_review_required"
 CONSUMER_GROUP = "phase4-swarm"
+TELEMETRY_CHANNEL = "telemetry:agent_events"
 
 
 def _parse_request(fields):
@@ -38,11 +40,88 @@ def process_message(
 ):
     request = _parse_request(fields)
     state = initial_state(request, input_stream)
-    result = (workflow or run_swarm)(request, input_stream)
     fingerprint = state["fingerprint"]
     token = state["lock_token"]
+    lock_memory = memory or DataOpsMemory(redis_client=redis_client)
+    ttl_seconds = int(os.getenv("LOCK_TTL_SECONDS", "300"))
+    if hasattr(lock_memory, "renew_dedup_lock"):
+        owns_lock = lock_memory.renew_dedup_lock(
+            fingerprint,
+            token,
+            ttl_seconds=ttl_seconds,
+        )
+        if not owns_lock:
+            owns_lock = lock_memory.acquire_dedup_lock(
+                fingerprint,
+                ttl_seconds=ttl_seconds,
+                token=token,
+            )
+    else:
+        owns_lock = True
+    if not owns_lock:
+        redis_client.xadd(
+            HUMAN_REVIEW_STREAM,
+            {
+                "fingerprint": fingerprint,
+                "request": json.dumps(
+                    {
+                        "fingerprint": fingerprint,
+                        "status": "LOCK_OWNERSHIP_LOST",
+                        "error_category": state["dlq_event"].get(
+                            "error_category"
+                        ),
+                    },
+                    sort_keys=True,
+                ),
+            },
+        )
+        redis_client.xack(input_stream, CONSUMER_GROUP, message_id)
+        return "LOCK_OWNERSHIP_LOST"
+    heartbeat = (
+        LockHeartbeat(
+            lock_memory,
+            fingerprint,
+            token,
+            ttl_seconds=ttl_seconds,
+        )
+        if hasattr(lock_memory, "renew_dedup_lock")
+        else nullcontext()
+    )
+
+    def publish_telemetry(event):
+        redis_client.publish(
+            TELEMETRY_CHANNEL,
+            json.dumps(
+                {
+                    "fingerprint": fingerprint,
+                    **event,
+                },
+                sort_keys=True,
+            ),
+        )
+
+    with heartbeat:
+        if workflow is None:
+            result = run_swarm(
+                request,
+                input_stream,
+                telemetry=publish_telemetry,
+            )
+        else:
+            result = workflow(request, input_stream)
 
     if result["status"] == "READY_FOR_SANDBOX":
+        handoff_ttl = int(
+            os.getenv("SANDBOX_QUEUE_LOCK_TTL_SECONDS", "3600")
+        )
+        if hasattr(lock_memory, "renew_dedup_lock") and not (
+            lock_memory.renew_dedup_lock(
+                fingerprint,
+                token,
+                ttl_seconds=handoff_ttl,
+            )
+        ):
+            raise RuntimeError("Could not renew the lock for sandbox handoff")
         sanitized_event = {
             "error_category": result["dlq_event"].get("error_category"),
             "error_message": result.get("sanitized_error_message", ""),
@@ -91,15 +170,14 @@ def process_message(
                 ),
             },
         )
-        lock_memory = memory or DataOpsMemory(redis_client=redis_client)
-        lock_memory.release_dedup_lock(fingerprint, token=token)
     elif result["status"] == "DROP_TO_DLQ":
-        lock_memory = memory or DataOpsMemory(redis_client=redis_client)
-        lock_memory.release_dedup_lock(fingerprint, token=token)
+        pass
     else:
         raise RuntimeError(f"Unrecognized Phase 4 state: {result['status']}")
 
     redis_client.xack(input_stream, CONSUMER_GROUP, message_id)
+    if result["status"] in {"ESCALATE_HUMAN", "DROP_TO_DLQ"}:
+        lock_memory.release_dedup_lock(fingerprint, token=token)
     return result["status"]
 
 

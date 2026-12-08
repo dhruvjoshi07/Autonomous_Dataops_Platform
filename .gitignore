@@ -9,3 +9,4 @@ metastore_db/
 hadoop/
 checkpoints/
 java_opts.txt
+artifacts/

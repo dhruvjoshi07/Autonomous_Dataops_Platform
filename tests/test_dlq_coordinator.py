@@ -123,6 +123,7 @@ class DlqCoordinatorTests(unittest.TestCase):
 
         self.assertEqual(outcome, "pending_replay")
         self.assertEqual(len(self.redis.streams[PENDING_REPLAY_STREAM]), 1)
+        self.assertIn(f"pending_replay:{fingerprint}", self.redis.streams)
         self.assertNotIn(DIAGNOSTIC_REQUESTS_STREAM, self.redis.streams)
         queued = self.redis.streams[PENDING_REPLAY_STREAM][0]
         replay_event = json.loads(queued["event"])

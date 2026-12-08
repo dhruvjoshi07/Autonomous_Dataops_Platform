@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -15,6 +16,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 TRANSFORMATIONS_PATH = ROOT_DIR / "engine" / "transformations.py"
 CONTRACT_PATH = ROOT_DIR / "contracts" / "order_event_v1.json"
 TARGET_FUNCTION = "process_and_validate_record"
+PROTECTED_GLOBALS = {"ORDER_SCHEMA", "CONTRACT_PATH"}
 MAX_RETRIES = 3
 CONFIDENCE_THRESHOLD = 0.80
 PII_FIELD_NAMES = {
@@ -154,6 +156,7 @@ class GeminiModel:
     def __init__(self, client, model_name):
         self.client = client
         self.model_name = model_name
+        self.last_usage = {}
 
     def _generate_json(self, system_instruction, prompt):
         from google.genai import types
@@ -167,6 +170,11 @@ class GeminiModel:
                 response_mime_type="application/json",
             ),
         )
+        usage = getattr(response, "usage_metadata", None)
+        self.last_usage = {
+            "prompt_tokens": getattr(usage, "prompt_token_count", 0) or 0,
+            "completion_tokens": getattr(usage, "candidates_token_count", 0) or 0,
+        }
         try:
             return json.loads(response.text)
         except (TypeError, json.JSONDecodeError) as exc:
@@ -218,6 +226,7 @@ class GeminiModel:
 def build_graph(
     author: Optional[Callable[[SwarmState], dict]] = None,
     judge: Optional[Callable[[SwarmState], float]] = None,
+    telemetry: Optional[Callable[[dict], None]] = None,
 ):
     llm = None
 
@@ -313,6 +322,7 @@ def build_graph(
             state["proposed_code"] or "",
             TARGET_FUNCTION,
             sample_payload=state.get("sample_values", []),
+            protected_globals=PROTECTED_GLOBALS,
         )
         return {
             "ast_errors": errors,
@@ -364,6 +374,77 @@ def build_graph(
             "feedback": feedback,
         }
 
+    def instrument(name, node):
+        def wrapped(state):
+            started_at = time.perf_counter()
+            try:
+                update = node(state)
+            except Exception as exc:
+                if telemetry is not None:
+                    telemetry(
+                        {
+                            "node": name,
+                            "latency_ms": round(
+                                (time.perf_counter() - started_at) * 1000,
+                                2,
+                            ),
+                            "success": False,
+                            "error_type": type(exc).__name__,
+                            "retry_count": state.get("retry_count", 0),
+                            "confidence_score": state.get(
+                                "confidence_score",
+                                0.0,
+                            ),
+                            "ast_reasons": state.get("ast_errors", []),
+                            "pii_reasons": state.get("pii_violations", []),
+                            "token_usage": (
+                                dict(getattr(llm, "last_usage", {}))
+                                if name in {"author", "judge"}
+                                else {}
+                            ),
+                        }
+                    )
+                raise
+            if telemetry is not None:
+                telemetry(
+                    {
+                        "node": name,
+                        "latency_ms": round(
+                            (time.perf_counter() - started_at) * 1000,
+                            2,
+                        ),
+                        "success": True,
+                        "status": update.get(
+                            "status",
+                            state.get("status", ""),
+                        ),
+                        "retry_count": update.get(
+                            "retry_count",
+                            state.get("retry_count", 0),
+                        ),
+                        "confidence_score": update.get(
+                            "confidence_score",
+                            state.get("confidence_score", 0.0),
+                        ),
+                        "ast_reasons": update.get(
+                            "ast_errors",
+                            state.get("ast_errors", []),
+                        ),
+                        "pii_reasons": update.get(
+                            "pii_violations",
+                            state.get("pii_violations", []),
+                        ),
+                        "token_usage": (
+                            dict(getattr(llm, "last_usage", {}))
+                            if name in {"author", "judge"}
+                            else {}
+                        ),
+                    }
+                )
+            return update
+
+        return wrapped
+
     def after_triage(state: SwarmState):
         if state.get("used_cached_patch"):
             return "audit"
@@ -384,10 +465,10 @@ def build_graph(
         return "author"
 
     graph = StateGraph(SwarmState)
-    graph.add_node("triage", triage)
-    graph.add_node("author", author_node)
-    graph.add_node("audit", audit_node)
-    graph.add_node("judge", judge_node)
+    graph.add_node("triage", instrument("triage", triage))
+    graph.add_node("author", instrument("author", author_node))
+    graph.add_node("audit", instrument("auditor", audit_node))
+    graph.add_node("judge", instrument("judge", judge_node))
     graph.add_edge(START, "triage")
     graph.add_conditional_edges(
         "triage",
@@ -447,7 +528,7 @@ def initial_state(message: dict, input_stream: str) -> SwarmState:
     )
 
 
-def run_swarm(message: dict, input_stream: str, workflow=None):
+def run_swarm(message: dict, input_stream: str, workflow=None, telemetry=None):
     state = initial_state(message, input_stream)
-    workflow = workflow or build_graph()
+    workflow = workflow or build_graph(telemetry=telemetry)
     return workflow.invoke(state)

@@ -116,9 +116,8 @@ The DLQ coordinator consumes `dlq_events` and acquires a Redis
 `SET NX EX` lock per structural fingerprint for 300 seconds. Duplicate events
 are preserved in the `pending_replay` Redis Stream. For the first event, a
 known fix is routed to `patch_reuse_requests`; a novel error is routed to
-`diagnostic_requests`. The AI/patch-authoring worker and the downstream
-validated patch/replay worker are integration boundaries and are not included
-in this repository.
+`diagnostic_requests`. The Phase 4 patch-authoring worker and Phase 5
+verification/replay workers described below consume these streams.
 
 The `DataOpsMemory` interface in `engine/memory.py` creates and queries
 PostgreSQL `dataops.error_memory` using cosine similarity. A match at or above
@@ -134,7 +133,9 @@ The lock token is included in diagnostic and patch-reuse requests. A
 downstream worker can release the lock after resolution using
 `DataOpsMemory.release_dedup_lock(fingerprint, token)`; a compare-and-delete
 script prevents it from releasing a newer owner's lock. Otherwise the lock
-expires after 300 seconds.
+expires after 300 seconds. Phase 4 and Phase 5 renew the lock with the same
+owner token while actively processing; sandbox-queued handoffs are extended
+to one hour and can only be claimed by the original token.
 
 To keep the large embedding-model dependencies and cache off `C:`, create a
 dedicated Phase 3 environment on `D:` and start the coordinator from the
@@ -192,3 +193,80 @@ python -m agent.worker
 
 Set `GEMINI_MODEL` to override the default `gemini-2.5-flash`. Run the Phase 4
 tests with `python -m unittest discover -s tests -p test_phase4_swarm.py -v`.
+
+## Phase 5: Isolated verification, GitOps, replay, and rollback
+
+The Phase 5 sandbox worker consumes `sandbox_verification_requests`. It checks
+the replacement function again, runs it in a short-lived Docker container,
+requires 50 deterministic golden records to match their expected outputs, and
+checks the contract and basic data-quality invariants. Container execution is
+limited to 30 seconds, 512 MiB, one CPU, and 64 processes; networking is
+disabled, the root filesystem is read-only, capabilities are dropped, and the
+container runs as an unprivileged user. The sandbox image must be addressed by
+an immutable SHA-256 digest.
+
+The privacy policy is **masked-only**: the exact failed payload is not passed
+from Phase 4 to the sandbox. The sandbox report explicitly marks the exact-case
+test unavailable, while still running the golden regression and contract
+checks. Payload values are excluded from telemetry and PR content. The
+deterministic schema and data-quality checks are GE-style assertions; this
+implementation does not install or invoke the Great Expectations package.
+
+The worker publishes node and sandbox/GitOps events to the Redis Pub/Sub
+channel `telemetry:agent_events`. Events include latency, status, confidence,
+AST/PII reasons, and Gemini token counts when the SDK provides them; raw
+payloads, prompts, and generated source are not telemetry fields. Redis lock
+heartbeats renew only while the matching owner token still holds the lock.
+
+Build a sandbox image from a trusted, digest-pinned Python base image, then
+configure the local image's immutable image ID:
+
+```powershell
+docker build `
+  -t adp-sandbox:local sandbox
+$env:SANDBOX_IMAGE = (docker image inspect adp-sandbox:local --format '{{.Id}}')
+```
+
+The Dockerfile pins the Python base image to the verified digest returned by
+`docker inspect --format='{{index .RepoDigests 0}}' python:3.11-slim`. Recheck
+that digest when intentionally updating the sandbox base image.
+
+Set `GITHUB_TOKEN` and `GITHUB_REPO=owner/repository` to enable the GitHub REST
+API mode. Without them, the worker writes an idempotently named sanitized
+patch/PR-body artifact under `artifacts/gitops/`. The integration opens or
+updates a PR; it does **not** auto-merge. Human approval and merging remain
+explicit prerequisites before replay.
+
+Start the Phase 5 worker:
+
+```powershell
+& D:\ADP_Spark\venv_phase3\Scripts\Activate.ps1
+pip install -r requirements.txt
+python -m worker.sandbox_worker
+```
+
+Phase 3 duplicate events are also indexed in `pending_replay:<fingerprint>`
+streams. After the reviewed patch has been merged and deployed to the replay
+worker's checkout, replay only that fingerprint:
+
+```powershell
+python -m worker.replay_worker <full-sha256-fingerprint>
+```
+
+The replay worker transforms the targeted stream and uses Iceberg
+`MERGE INTO ... WHEN NOT MATCHED THEN INSERT` on `event_id`; stream entries
+are acknowledged only after the Iceberg commit succeeds. Reprocessing after a
+crash is safe because the merge is idempotent.
+
+Inspect snapshots or roll back to an existing snapshot (the service creates a
+recovery tag for the current snapshot before rollback):
+
+```powershell
+python -m engine.rollback_api history --table lakehouse.sales.stream_orders
+python -m engine.rollback_api rollback --table lakehouse.sales.stream_orders --snapshot-id <snapshot-id>
+```
+
+Run the combined unit suite with
+`python -m unittest discover -s tests -v`. Live Docker sandbox execution
+requires the digest-pinned image above; live GitHub PR creation requires local
+credentials and is intentionally not needed for unit tests.

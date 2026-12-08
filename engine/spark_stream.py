@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import uuid
 
 from dotenv import load_dotenv
 from kafka import KafkaProducer
@@ -172,7 +173,19 @@ def process_micro_batch(batch_df, batch_id: int):
 
     if valid_records:
         clean_df = spark.createDataFrame(valid_records, schema=target_schema)
-        clean_df.writeTo("lakehouse.sales.stream_orders").append()
+        view_name = f"stream_orders_batch_{uuid.uuid4().hex}"
+        clean_df.createOrReplaceTempView(view_name)
+        try:
+            spark.sql(
+                f"""
+                MERGE INTO lakehouse.sales.stream_orders AS target
+                USING {view_name} AS source
+                ON target.event_id = source.event_id
+                WHEN NOT MATCHED THEN INSERT *
+                """
+            )
+        finally:
+            spark.catalog.dropTempView(view_name)
 
     print(
         f"[Batch {batch_id}] Processed={len(rows)} | "

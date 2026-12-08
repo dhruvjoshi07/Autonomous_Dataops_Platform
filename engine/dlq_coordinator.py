@@ -13,6 +13,7 @@ LOCK_TTL_SECONDS = 300
 DIAGNOSTIC_REQUESTS_STREAM = "diagnostic_requests"
 PATCH_REUSE_REQUESTS_STREAM = "patch_reuse_requests"
 PENDING_REPLAY_STREAM = "pending_replay"
+PENDING_REPLAY_BY_FINGERPRINT = "pending_replay:"
 
 
 def process_dlq_event(
@@ -35,11 +36,20 @@ def process_dlq_event(
         ttl_seconds=lock_ttl_seconds,
         token=lock_token,
     ):
-        memory.redis_client.xadd(
+        event_json = json.dumps(event, sort_keys=True)
+        global_message_id = memory.redis_client.xadd(
             PENDING_REPLAY_STREAM,
             {
                 "fingerprint": fingerprint,
-                "event": json.dumps(event, sort_keys=True),
+                "event": event_json,
+            },
+        )
+        memory.redis_client.xadd(
+            f"{PENDING_REPLAY_BY_FINGERPRINT}{fingerprint}",
+            {
+                "fingerprint": fingerprint,
+                "original_stream_id": global_message_id,
+                "event": event_json,
             },
         )
         return "pending_replay"
