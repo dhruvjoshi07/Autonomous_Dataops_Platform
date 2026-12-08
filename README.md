@@ -181,3 +181,9 @@ python -m command_center.server
 ```
 
 Open <http://127.0.0.1:8765> in your browser.
+
+## Live Autonomous Healing Proof
+[autonomous-dataops-command-center-demo.webm](https://github.com/user-attachments/assets/60555d8a-59cb-4970-b523-f97529d2a797)
+
+
+
