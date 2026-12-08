@@ -1,4 +1,3 @@
-Markdown
 # Autonomous Self-Healing DataOps Platform
 
 ![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)
