@@ -11,21 +11,28 @@ An event-driven, autonomous DataOps platform that detects real-time streaming sc
 
 ---
 
+## Live Autonomous Healing Proof
+
+* **Live Automated Pull Request:** [PR #1 — `fix/auto-heal-7d8f275b`](https://github.com/dhruvjoshi07/Autonomous_Dataops_Platform/pull/1) *(Generated autonomously by the LangGraph + Gemini swarm, verified in the isolated Docker sandbox, and opened via GitOps REST API)*
+* **Test Suite:** `38/38` unit and end-to-end integration tests passing.
+
+---
+
 ## System Architecture
 
 ```mermaid
 flowchart LR
-    A[Redpanda / Kafka] --> B[PySpark Gatekeeper]
-    B -->|Valid| C[(Apache Iceberg)]
-    B -->|Invalid / Drift| D[Redis DLQ & Lock]
-    D --> E{pgvector >= 0.92?}
-    E -->|Match| F[AST & PII Auditor]
-    E -->|Novel| G[LangGraph Gemini Swarm]
+    A["Redpanda / Kafka"] --> B["PySpark Gatekeeper"]
+    B -->|Valid| C[("Apache Iceberg")]
+    B -->|Invalid / Drift| D["Redis DLQ & Lock"]
+    D --> E{"pgvector >= 0.92?"}
+    E -->|Match| F["AST & PII Auditor"]
+    E -->|Novel| G["LangGraph Gemini Swarm"]
     G --> F
-    F -->|Confidence >= 0.80| H[Zero-Trust Docker Sandbox]
-    H -->|Pass| I[GitOps Auto-PR & Replay]
-    H -->|Fail| J[Human Review Queue]
-    I --> K[Live Command Center]
+    F -->|"Confidence >= 0.80"| H["Zero-Trust Docker Sandbox"]
+    H -->|Pass| I["GitOps Auto-PR & Replay"]
+    H -->|Fail| J["Human Review Queue"]
+    I --> K["Live Command Center"]
 ```
 
 ## Phase 1: Local Iceberg Lakehouse
