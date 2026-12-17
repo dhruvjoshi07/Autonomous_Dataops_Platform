@@ -1,4 +1,4 @@
-# Autonomous Self-Healing DataOps Platform
+# Autonomous Self-Healing DataOps Platform 
 
 ![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)
 ![PySpark](https://img.shields.io/badge/Apache%20Spark-3.5.1-orange?logo=apachespark)
@@ -186,4 +186,6 @@ Open <http://127.0.0.1:8765> in your browser.
 [autonomous-dataops-command-center-demo.webm](https://github.com/user-attachments/assets/60555d8a-59cb-4970-b523-f97529d2a797)
 
 Thank You!
+
+
 
