@@ -8,7 +8,11 @@ from typing import Callable, Optional
 from langgraph.graph import END, START, StateGraph
 
 from agent.ast_validator import validate_replacement
-from agent.prompts import AUTHOR_SYSTEM_PROMPT, JUDGE_SYSTEM_PROMPT
+from agent.prompts import (
+    AUTHOR_SYSTEM_PROMPT,
+    JUDGE_SYSTEM_PROMPT,
+    build_reflexion_prompt,
+)
 from agent.state import SwarmState
 
 
@@ -16,6 +20,13 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 TRANSFORMATIONS_PATH = ROOT_DIR / "engine" / "transformations.py"
 CONTRACT_PATH = ROOT_DIR / "contracts" / "order_event_v1.json"
 TARGET_FUNCTION = "process_and_validate_record"
+SANDBOX_RETRY_STREAM = os.getenv(
+    "SANDBOX_RETRY_STREAM",
+    "sandbox_retry_requests",
+)
+MAX_REFLEXION_ATTEMPTS = int(os.getenv("MAX_REFLEXION_ATTEMPTS", "2"))
+if MAX_REFLEXION_ATTEMPTS < 0:
+    raise ValueError("MAX_REFLEXION_ATTEMPTS must be non-negative")
 PROTECTED_GLOBALS = {"ORDER_SCHEMA", "CONTRACT_PATH"}
 MAX_RETRIES = 3
 CONFIDENCE_THRESHOLD = 0.80
@@ -193,6 +204,13 @@ class GeminiModel:
             },
             sort_keys=True,
         )
+        if state.get("attempt", 0) > 0:
+            prompt = build_reflexion_prompt(
+                prompt,
+                state.get("previous_patch", ""),
+                state.get("sandbox_feedback", ""),
+                state["attempt"],
+            )
         result = self._generate_json(AUTHOR_SYSTEM_PROMPT, prompt)
         if not isinstance(result, dict) or not all(
             isinstance(result.get(key), str)
@@ -490,7 +508,11 @@ def build_graph(
 
 
 def initial_state(message: dict, input_stream: str) -> SwarmState:
-    if input_stream not in {"diagnostic_requests", "patch_reuse_requests"}:
+    if input_stream not in {
+        "diagnostic_requests",
+        "patch_reuse_requests",
+        SANDBOX_RETRY_STREAM,
+    }:
         raise ValueError(f"Unsupported Phase 3 stream: {input_stream}")
     event = message.get("event")
     if not isinstance(event, dict):
@@ -501,6 +523,23 @@ def initial_state(message: dict, input_stream: str) -> SwarmState:
         raise ValueError("Stream request requires a fingerprint")
     if not isinstance(lock_token, str) or not lock_token:
         raise ValueError("Stream request requires its lock token")
+
+    attempt = message.get("attempt", 0)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        raise ValueError("Stream request attempt must be a non-negative integer")
+    if input_stream == SANDBOX_RETRY_STREAM and attempt < 1:
+        raise ValueError("Sandbox retry request attempt must be at least one")
+    if input_stream == SANDBOX_RETRY_STREAM and attempt > MAX_REFLEXION_ATTEMPTS:
+        raise ValueError("Sandbox retry request exceeded the configured attempt limit")
+    previous_patch = message.get("previous_patch", "")
+    sandbox_feedback = message.get("sandbox_feedback", "")
+    if input_stream == SANDBOX_RETRY_STREAM and (
+        not isinstance(previous_patch, str)
+        or not previous_patch.strip()
+        or not isinstance(sandbox_feedback, str)
+        or not sandbox_feedback.strip()
+    ):
+        raise ValueError("Sandbox retry request requires patch and feedback")
 
     semantic_match = message.get("semantic_match")
     cached_patch = (
@@ -520,6 +559,9 @@ def initial_state(message: dict, input_stream: str) -> SwarmState:
         lock_token=lock_token,
         dlq_event=event,
         retry_count=0,
+        attempt=attempt,
+        previous_patch=previous_patch,
+        sandbox_feedback=sandbox_feedback,
         status="QUEUED",
         input_stream=input_stream,
         semantic_match=semantic_match,

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -16,8 +17,25 @@ from sandbox.sandbox_runner import run_verification
 
 INPUT_STREAM = "sandbox_verification_requests"
 HUMAN_REVIEW_STREAM = "human_review_required"
+RETRY_STREAM = os.getenv("SANDBOX_RETRY_STREAM", "sandbox_retry_requests")
+MAX_REFLEXION_ATTEMPTS = int(os.getenv("MAX_REFLEXION_ATTEMPTS", "2"))
 TELEMETRY_CHANNEL = "telemetry:agent_events"
 CONSUMER_GROUP = "phase5-sandbox"
+SAFE_FAILURE_LABELS = {
+    "golden_regression",
+    "invalid_sandbox_report",
+    "quality_assertion",
+    "sandbox_timeout",
+}
+SAFE_ERROR_TYPES = {
+    "AssertionError",
+    "JSONDecodeError",
+    "KeyError",
+    "RuntimeError",
+    "TimeoutError",
+    "TypeError",
+    "ValueError",
+}
 
 
 def _parse_request(fields):
@@ -41,6 +59,123 @@ def _publish(redis_client, fingerprint, stage, **details):
     )
     redis_client.xadd(TELEMETRY_CHANNEL, {"data": serialized}, maxlen=1000)
     redis_client.publish(TELEMETRY_CHANNEL, serialized)
+
+
+def build_sanitized_feedback(report):
+    if not isinstance(report, dict):
+        return "sandbox_verification_failed"
+    parts = []
+    error_type = report.get("error_type")
+    if isinstance(error_type, str) and error_type in SAFE_ERROR_TYPES:
+        parts.append(f"error_type={error_type}")
+    labels = []
+    reason = report.get("reason")
+    if isinstance(reason, str) and reason in SAFE_FAILURE_LABELS:
+        labels.append(reason)
+    assertions = report.get("failed_assertions")
+    if isinstance(assertions, list):
+        labels.extend(
+            item
+            for item in assertions
+            if isinstance(item, str) and item in SAFE_FAILURE_LABELS
+        )
+    stderr_summary = report.get("stderr_summary")
+    if isinstance(stderr_summary, str):
+        labels.extend(
+            label
+            for label in sorted(SAFE_FAILURE_LABELS)
+            if re.search(rf"\b{re.escape(label)}\b", stderr_summary[-300:])
+        )
+    if labels:
+        parts.append(
+            f"failed_assertions={','.join(list(dict.fromkeys(labels))[:5])}"
+        )
+    return " | ".join(parts) or "sandbox_verification_failed"
+
+
+def _request_attempt(request):
+    attempt = request.get("attempt", 0)
+    if isinstance(attempt, bool):
+        raise ValueError("Sandbox request attempt must be a non-negative integer")
+    try:
+        parsed = int(attempt)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Sandbox request attempt must be a non-negative integer"
+        ) from exc
+    if parsed < 0 or str(parsed) != str(attempt):
+        raise ValueError("Sandbox request attempt must be a non-negative integer")
+    return parsed
+
+
+def handle_sandbox_failure(
+    redis_client,
+    request,
+    report,
+    emit_event=None,
+    retry_allowed=True,
+):
+    attempt = _request_attempt(request)
+    feedback = build_sanitized_feedback(report)
+    previous_patch = request.get("proposed_code")
+    can_retry = (
+        retry_allowed
+        and attempt < MAX_REFLEXION_ATTEMPTS
+        and isinstance(previous_patch, str)
+        and bool(previous_patch.strip())
+    )
+    fingerprint = request.get("fingerprint", "")
+    if can_retry:
+        retry_payload = {
+            **request,
+            "attempt": str(attempt + 1),
+            "previous_patch": previous_patch,
+            "sandbox_feedback": feedback,
+            "retry_reason": "reflexion_self_correction",
+        }
+        redis_client.xadd(
+            RETRY_STREAM,
+            {
+                "fingerprint": fingerprint,
+                "request": json.dumps(retry_payload, sort_keys=True),
+            },
+        )
+        if emit_event is not None:
+            emit_event(
+                stage="reflexion_retry_queued",
+                status="retrying",
+                fingerprint=fingerprint,
+                attempt=attempt + 1,
+                reason=feedback,
+            )
+        return "retrying"
+
+    review_request = {
+        "fingerprint": fingerprint,
+        "status": "SANDBOX_FAILED",
+        "masked_payload": request.get("masked_payload"),
+        "confidence_score": request.get("confidence_score"),
+        "final_reason": feedback,
+        "attempts_exhausted": str(attempt),
+    }
+    if not retry_allowed:
+        review_request["status"] = "LOCK_OWNERSHIP_LOST"
+    redis_client.xadd(
+        HUMAN_REVIEW_STREAM,
+        {
+            "fingerprint": fingerprint,
+            "request": json.dumps(review_request, sort_keys=True),
+        },
+    )
+    if emit_event is not None:
+        emit_event(
+            stage="human_review_required",
+            status="exhausted" if retry_allowed else "lock_ownership_lost",
+            fingerprint=fingerprint,
+            attempt=attempt,
+            reason=feedback,
+        )
+    return "human_review" if retry_allowed else "LOCK_OWNERSHIP_LOST"
 
 
 def process_message(
@@ -102,38 +237,20 @@ def process_message(
             ttl_seconds=ttl_seconds,
         ):
             verification = (verifier or run_verification)(request)
-            _publish(
-                redis_client,
-                fingerprint,
-                "sandbox",
-                latency_ms=round((time.perf_counter() - started_at) * 1000, 2),
-                passed=verification.get("passed") is True,
-                report=verification.get("report", {}),
-            )
-            if verification.get("passed") is not True:
-                redis_client.xadd(
-                    HUMAN_REVIEW_STREAM,
-                    {
-                        "fingerprint": fingerprint,
-                        "request": json.dumps(
-                            {
-                                "fingerprint": fingerprint,
-                                "status": "SANDBOX_FAILED",
-                                "masked_payload": request.get("masked_payload"),
-                                "confidence_score": request.get(
-                                    "confidence_score"
-                                ),
-                                "sandbox_report": verification.get(
-                                    "report",
-                                    {},
-                                ),
-                            },
-                            sort_keys=True,
-                        ),
-                    },
+            passed = verification.get("passed") is True
+            report = verification.get("report", {})
+            if passed:
+                _publish(
+                    redis_client,
+                    fingerprint,
+                    "sandbox",
+                    latency_ms=round(
+                        (time.perf_counter() - started_at) * 1000,
+                        2,
+                    ),
+                    passed=True,
+                    report=report,
                 )
-                status = "SANDBOX_FAILED"
-            else:
                 create_pr = gitops or create_pull_request
                 pr_result = create_pr(request, verification)
                 memory.save_resolved_fix(
@@ -150,7 +267,61 @@ def process_message(
                     pr_url=pr_result.get("pr_url", ""),
                 )
                 status = pr_result["status"]
+            else:
+                attempt = _request_attempt(request)
+                retry_available = (
+                    attempt < MAX_REFLEXION_ATTEMPTS
+                    and bool(request.get("proposed_code"))
+                )
+                lock_ttl = ttl_seconds
+                if retry_available:
+                    lock_ttl = max(
+                        ttl_seconds,
+                        int(
+                            os.getenv(
+                                "SANDBOX_QUEUE_LOCK_TTL_SECONDS",
+                                "3600",
+                            )
+                        ),
+                    )
+                owns_lock = memory.renew_dedup_lock(
+                    fingerprint,
+                    token,
+                    ttl_seconds=lock_ttl,
+                )
+                safe_feedback = build_sanitized_feedback(report)
+                _publish(
+                    redis_client,
+                    fingerprint,
+                    "sandbox",
+                    latency_ms=round(
+                        (time.perf_counter() - started_at) * 1000,
+                        2,
+                    ),
+                    passed=False,
+                    failure_summary=safe_feedback,
+                )
+                status = handle_sandbox_failure(
+                    redis_client,
+                    request,
+                    report,
+                    emit_event=lambda **details: _publish(
+                        redis_client,
+                        fingerprint,
+                        details.pop("stage"),
+                        **{
+                            key: value
+                            for key, value in details.items()
+                            if key != "fingerprint"
+                        },
+                    ),
+                    retry_allowed=owns_lock,
+                )
         redis_client.xack(INPUT_STREAM, CONSUMER_GROUP, message_id)
+        if status == "retrying":
+            return status
+        if status == "LOCK_OWNERSHIP_LOST":
+            return status
         if not memory.release_dedup_lock(fingerprint, token=token):
             raise RuntimeError("Could not release lock after Phase 5 terminal state")
         return status

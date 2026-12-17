@@ -9,11 +9,15 @@ from redis.exceptions import ResponseError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent.graph import initial_state, run_swarm
+from agent.graph import SANDBOX_RETRY_STREAM, initial_state, run_swarm
 from engine.memory import DataOpsMemory, LockHeartbeat
 
 
-INPUT_STREAMS = ("diagnostic_requests", "patch_reuse_requests")
+INPUT_STREAMS = (
+    "diagnostic_requests",
+    "patch_reuse_requests",
+    SANDBOX_RETRY_STREAM,
+)
 SANDBOX_STREAM = "sandbox_verification_requests"
 HUMAN_REVIEW_STREAM = "human_review_required"
 CONSUMER_GROUP = "phase4-swarm"
@@ -30,6 +34,38 @@ def _parse_request(fields):
     return request
 
 
+def _parse_retry_request(fields):
+    raw_request = fields.get("request")
+    if not isinstance(raw_request, str):
+        raise ValueError("Redis retry message is missing the request field")
+    retry = json.loads(raw_request)
+    if not isinstance(retry, dict):
+        raise ValueError("Redis retry request must contain a JSON object")
+    fingerprint = retry.get("fingerprint", fields.get("fingerprint"))
+    event = retry.get("dlq_event")
+    if not isinstance(event, dict):
+        raise ValueError("Redis retry request is missing its sanitized event")
+    attempt = retry.get("attempt")
+    if isinstance(attempt, bool):
+        raise ValueError("Redis retry request attempt must be a positive integer")
+    try:
+        attempt = int(attempt)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "Redis retry request attempt must be a positive integer"
+        ) from exc
+    if attempt < 1:
+        raise ValueError("Redis retry request attempt must be a positive integer")
+    return {
+        "fingerprint": fingerprint,
+        "lock_token": retry.get("lock_token"),
+        "event": event,
+        "attempt": attempt,
+        "previous_patch": retry.get("previous_patch"),
+        "sandbox_feedback": retry.get("sandbox_feedback"),
+    }
+
+
 def process_message(
     redis_client,
     input_stream,
@@ -38,7 +74,10 @@ def process_message(
     workflow=None,
     memory=None,
 ):
-    request = _parse_request(fields)
+    if input_stream == SANDBOX_RETRY_STREAM:
+        request = _parse_retry_request(fields)
+    else:
+        request = _parse_request(fields)
     state = initial_state(request, input_stream)
     fingerprint = state["fingerprint"]
     token = state["lock_token"]
@@ -181,6 +220,10 @@ def process_message(
                         "confidence_score": result["confidence_score"],
                         "input_stream": input_stream,
                         "semantic_match": result.get("semantic_match"),
+                        "attempt": result.get(
+                            "attempt",
+                            request.get("attempt", 0),
+                        ),
                     },
                     sort_keys=True,
                 ),

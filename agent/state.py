@@ -24,3 +24,6 @@ class SwarmState(TypedDict, total=False):
     sample_values: List[Any]
     diff_lines: int
     used_cached_patch: bool
+    attempt: int
+    previous_patch: str
+    sandbox_feedback: str
