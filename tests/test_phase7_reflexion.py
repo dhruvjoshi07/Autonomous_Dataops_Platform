@@ -1,9 +1,15 @@
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from agent.graph import GeminiModel, build_graph, initial_state
 from agent.prompts import build_reflexion_prompt
 from agent.worker import SANDBOX_STREAM, process_message
+from sandbox.sandbox_runner import CONTRACT_PATH, HARNESS
 from worker.sandbox_worker import (
     HUMAN_REVIEW_STREAM,
     MAX_REFLEXION_ATTEMPTS,
@@ -136,6 +142,56 @@ class SandboxReflexionTests(unittest.TestCase):
         self.assertIn("golden_regression", feedback)
         self.assertNotIn("private@example.test", feedback)
         self.assertNotIn("987654321", feedback)
+
+    def test_sandbox_failure_report_identifies_structure_without_values(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            project = root / "project"
+            engine = project / "engine"
+            contracts = project / "contracts"
+            engine.mkdir(parents=True)
+            contracts.mkdir()
+            (engine / "__init__.py").write_text("", encoding="utf-8")
+            (engine / "transformations.py").write_text(
+                VALID_PATCH,
+                encoding="utf-8",
+            )
+            (contracts / "order_event_v1.json").write_text(
+                CONTRACT_PATH.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            harness = root / "verify.py"
+            harness.write_text(HARNESS, encoding="utf-8")
+            environment = os.environ.copy()
+            environment["ADP_SANDBOX_WORKSPACE"] = str(root)
+            result = subprocess.run(
+                [sys.executable, str(harness)],
+                cwd=root,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        self.assertNotEqual(result.returncode, 0)
+        report = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(report["assertion_name"], "valid_record_flag")
+        self.assertEqual(report["field_path"], "is_valid")
+        self.assertEqual(report["expected_type"], "bool")
+        self.assertEqual(report["actual_type"], "bool")
+        feedback = build_sanitized_feedback(
+            {
+                **report,
+                "actual_value": "private@example.test",
+                "missing_keys": ["user_id", "private@example.test"],
+            }
+        )
+        self.assertIn("assertion=valid_record_flag", feedback)
+        self.assertIn("field=is_valid", feedback)
+        self.assertIn("actual_state=false", feedback)
+        self.assertIn("missing_keys=user_id", feedback)
+        self.assertNotIn("private@example.test", feedback)
+        self.assertNotIn("golden-000", result.stdout)
 
     def test_failure_retains_lock_and_queues_retry_for_refinement(self):
         redis_client = FakeRedis()

@@ -21,7 +21,75 @@ import os
 import sys
 from pathlib import Path
 
-from jsonschema import validate
+from jsonschema import ValidationError, validate
+
+SAFE_TYPES = {"bool", "dict", "float", "int", "list", "NoneType", "str"}
+CONTRACT_FIELDS = (
+    "event_id",
+    "order_id",
+    "user_id",
+    "amount",
+    "currency",
+    "status",
+    "event_ts",
+)
+
+def safe_type(value):
+    name = type(value).__name__
+    return name if name in SAFE_TYPES else "other"
+
+def fail(reason, **details):
+    print(json.dumps({"ok": False, "reason": reason, **details}, sort_keys=True))
+    sys.exit(1)
+
+def diagnose_record(expected, actual):
+    if not isinstance(actual, dict):
+        return {
+            "assertion_name": "golden_record_shape",
+            "field_path": "record",
+            "expected_type": "dict",
+            "actual_type": safe_type(actual),
+        }
+    missing = [key for key in expected if key not in actual]
+    if missing:
+        field = missing[0]
+        return {
+            "assertion_name": "golden_record_field",
+            "field_path": "record." + field,
+            "expected_type": safe_type(expected[field]),
+            "actual_type": "missing",
+            "missing_keys": missing[:7],
+        }
+    for field, expected_value in expected.items():
+        actual_value = actual[field]
+        expected_type = safe_type(expected_value)
+        actual_type = safe_type(actual_value)
+        if expected_type != actual_type:
+            return {
+                "assertion_name": "golden_record_field",
+                "field_path": "record." + field,
+                "expected_type": expected_type,
+                "actual_type": actual_type,
+                "mismatch_kind": "type_mismatch",
+            }
+        if actual_value != expected_value:
+            return {
+                "assertion_name": "golden_record_field",
+                "field_path": "record." + field,
+                "expected_type": expected_type,
+                "actual_type": actual_type,
+                "mismatch_kind": "value_mismatch",
+            }
+    extra_count = sum(1 for key in actual if key not in expected)
+    if extra_count:
+        return {
+            "assertion_name": "golden_record_fields",
+            "field_path": "record",
+            "mismatch_kind": "unexpected_fields",
+            "unexpected_key_count": extra_count,
+        }
+    return None
+
 workspace = Path(os.getenv("ADP_SANDBOX_WORKSPACE", "/workspace"))
 project = workspace / "project"
 sys.path.insert(0, str(project))
@@ -51,13 +119,85 @@ for index in range(50):
         "event_ts": source["event_ts"],
     }
     result = process_and_validate_record(json.dumps(source))
-    if not result.get("is_valid") or result.get("record") != expected:
-        print(json.dumps({"ok": False, "reason": "golden_regression"}))
-        sys.exit(1)
-    validate(instance=result["record"], schema=schema)
-    if not result["record"].get("event_id") or result["record"]["amount"] < 0:
-        print(json.dumps({"ok": False, "reason": "quality_assertion"}))
-        sys.exit(1)
+    if not isinstance(result, dict):
+        fail(
+            "golden_regression",
+            assertion_name="result_shape",
+            field_path="result",
+            expected_type="dict",
+            actual_type=safe_type(result),
+        )
+    if result.get("is_valid") is not True:
+        valid_flag = result.get("is_valid")
+        fail(
+            "golden_regression",
+            assertion_name="valid_record_flag",
+            field_path="is_valid",
+            expected_type="bool",
+            actual_type=(
+                "missing"
+                if "is_valid" not in result
+                else safe_type(valid_flag)
+            ),
+            expected_state="true",
+            actual_state=(
+                "missing"
+                if "is_valid" not in result
+                else "false"
+                if valid_flag is False
+                else "other"
+            ),
+        )
+    mismatch = diagnose_record(expected, result.get("record"))
+    if mismatch:
+        fail("golden_regression", **mismatch)
+    try:
+        validate(instance=result["record"], schema=schema)
+    except ValidationError as exc:
+        path = [
+            part
+            for part in exc.absolute_path
+            if isinstance(part, str) and part in CONTRACT_FIELDS
+        ]
+        field_path = "record." + ".".join(path) if path else "record"
+        validator_name = (
+            exc.validator
+            if exc.validator
+            in {
+                "additionalProperties",
+                "enum",
+                "format",
+                "maximum",
+                "minimum",
+                "required",
+                "type",
+            }
+            else "other"
+        )
+        fail(
+            "quality_assertion",
+            assertion_name="contract_validation",
+            field_path=field_path,
+            actual_type=safe_type(exc.instance),
+            validator=validator_name,
+        )
+    if not result["record"].get("event_id"):
+        fail(
+            "quality_assertion",
+            assertion_name="event_id_present",
+            field_path="record.event_id",
+            expected_type="str",
+            actual_type=safe_type(result["record"].get("event_id")),
+        )
+    if result["record"]["amount"] < 0:
+        fail(
+            "quality_assertion",
+            assertion_name="non_negative_amount",
+            field_path="record.amount",
+            expected_type="float",
+            actual_type=safe_type(result["record"]["amount"]),
+            constraint="minimum:0",
+        )
     passed += 1
 
 print(json.dumps({

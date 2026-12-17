@@ -36,6 +36,36 @@ SAFE_ERROR_TYPES = {
     "TypeError",
     "ValueError",
 }
+SAFE_ASSERTIONS = {
+    "contract_validation",
+    "event_id_present",
+    "golden_record_field",
+    "golden_record_fields",
+    "golden_record_shape",
+    "non_negative_amount",
+    "result_shape",
+    "valid_record_flag",
+}
+SAFE_FIELDS = {
+    "event_id",
+    "order_id",
+    "user_id",
+    "amount",
+    "currency",
+    "status",
+    "event_ts",
+}
+SAFE_TYPES = {
+    "bool",
+    "dict",
+    "float",
+    "int",
+    "list",
+    "missing",
+    "NoneType",
+    "other",
+    "str",
+}
 
 
 def _parse_request(fields):
@@ -90,6 +120,58 @@ def build_sanitized_feedback(report):
         parts.append(
             f"failed_assertions={','.join(list(dict.fromkeys(labels))[:5])}"
         )
+    if (
+        isinstance(report.get("reason"), str)
+        and report["reason"] in SAFE_FAILURE_LABELS
+    ):
+        assertion = report.get("assertion_name")
+        if isinstance(assertion, str) and assertion in SAFE_ASSERTIONS:
+            parts.append(f"assertion={assertion}")
+        field_path = report.get("field_path")
+        allowed_paths = {"result", "is_valid", "record"} | {
+            f"record.{field}" for field in SAFE_FIELDS
+        }
+        if isinstance(field_path, str) and field_path in allowed_paths:
+            parts.append(f"field={field_path}")
+        for key in ("expected_type", "actual_type"):
+            value = report.get(key)
+            if isinstance(value, str) and value in SAFE_TYPES:
+                parts.append(f"{key}={value}")
+        for key in ("expected_state", "actual_state", "mismatch_kind"):
+            value = report.get(key)
+            if isinstance(value, str) and value in {
+                "false",
+                "missing",
+                "other",
+                "true",
+                "type_mismatch",
+                "unexpected_fields",
+                "value_mismatch",
+            }:
+                parts.append(f"{key}={value}")
+        missing_keys = report.get("missing_keys")
+        if isinstance(missing_keys, list):
+            safe_missing = [
+                key
+                for key in missing_keys
+                if isinstance(key, str) and key in SAFE_FIELDS
+            ][:7]
+            if safe_missing:
+                parts.append(f"missing_keys={','.join(safe_missing)}")
+        validator = report.get("validator")
+        if isinstance(validator, str) and validator in {
+            "additionalProperties",
+            "enum",
+            "format",
+            "maximum",
+            "minimum",
+            "other",
+            "required",
+            "type",
+        }:
+            parts.append(f"validator={validator}")
+        if report.get("constraint") == "minimum:0":
+            parts.append("constraint=minimum:0")
     return " | ".join(parts) or "sandbox_verification_failed"
 
 
