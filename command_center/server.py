@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 import json
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -7,32 +10,129 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+from redis.exceptions import RedisError
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT_DIR / "command_center" / "dashboard.html"
 TELEMETRY_KEY = "telemetry:agent_events"
+AUTO_REPLAY_STREAM = "auto_replay_requests"
+WEBHOOK_BODY_LIMIT = 1024 * 1024
+AUTO_HEAL_BRANCH = re.compile(r"^fix/auto-heal-([a-f0-9]{8,64})$")
 STREAMS = (
     "diagnostic_requests",
     "patch_reuse_requests",
     "sandbox_verification_requests",
     "human_review_required",
     "pending_replay",
+    AUTO_REPLAY_STREAM,
 )
 GROUPS = {
     "diagnostic_requests": "phase4-swarm",
     "patch_reuse_requests": "phase4-swarm",
     "sandbox_verification_requests": "phase5-sandbox",
     "pending_replay": "phase5-replay",
+    AUTO_REPLAY_STREAM: "phase7-auto-replay",
 }
 
 
+def _header(headers, name):
+    target = name.lower()
+    return next(
+        (
+            value
+            for key, value in headers.items()
+            if key.lower() == target
+        ),
+        "",
+    )
+
+
+def handle_github_webhook(raw_body, headers, redis_client, secret=None):
+    secret = (
+        os.getenv("GITHUB_WEBHOOK_SECRET", "")
+        if secret is None
+        else secret
+    )
+    signature = _header(headers, "X-Hub-Signature-256")
+    if not secret or not signature.startswith("sha256="):
+        return 401, {"error": "invalid_signature"}
+    expected = "sha256=" + hmac.new(
+        secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return 401, {"error": "invalid_signature"}
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 400, {"error": "invalid_json"}
+    if not isinstance(payload, dict):
+        return 400, {"error": "invalid_payload"}
+
+    if _header(headers, "X-GitHub-Event") != "pull_request":
+        return 200, {"status": "ignored", "reason": "non_pr_event"}
+    pull_request = payload.get("pull_request")
+    if not isinstance(pull_request, dict):
+        return 400, {"error": "invalid_pull_request"}
+    if (
+        payload.get("action") != "closed"
+        or pull_request.get("merged") is not True
+    ):
+        return 200, {"status": "ignored", "reason": "pr_not_merged"}
+
+    head = pull_request.get("head")
+    branch = head.get("ref") if isinstance(head, dict) else None
+    match = (
+        AUTO_HEAL_BRANCH.fullmatch(branch)
+        if isinstance(branch, str)
+        else None
+    )
+    if match is None:
+        return 200, {"status": "ignored", "reason": "not_auto_heal_branch"}
+
+    fingerprint_prefix = match.group(1)
+    pr_number = pull_request.get("number", payload.get("number", ""))
+    if isinstance(pr_number, bool) or not isinstance(pr_number, (int, str)):
+        return 400, {"error": "invalid_pull_request_number"}
+    delivery_id = _header(headers, "X-GitHub-Delivery")
+    redis_client.xadd(
+        AUTO_REPLAY_STREAM,
+        {
+            "fingerprint_prefix": fingerprint_prefix,
+            "pr_number": str(pr_number),
+            "branch": branch,
+            "delivery_id": delivery_id,
+        },
+    )
+    event = {
+        "stage": "auto_replay_queued",
+        "status": "queued",
+        "fingerprint": fingerprint_prefix,
+        "pr_number": pr_number,
+    }
+    serialized = json.dumps(event, sort_keys=True)
+    redis_client.xadd(TELEMETRY_KEY, {"data": serialized}, maxlen=1000)
+    redis_client.publish(TELEMETRY_KEY, serialized)
+    return 202, {
+        "status": "queued",
+        "fingerprint_prefix": fingerprint_prefix,
+    }
+
+
 class CommandCenterService:
-    def __init__(self, redis_client, database_url=None):
+    def __init__(self, redis_client, database_url=None, webhook_secret=None):
         self.redis_client = redis_client
         self.database_url = database_url or os.getenv(
             "CONTROL_DATABASE_URL",
             "postgresql://admin:password@127.0.0.1:15432/dataops",
+        )
+        self.webhook_secret = (
+            os.getenv("GITHUB_WEBHOOK_SECRET", "")
+            if webhook_secret is None
+            else webhook_secret
         )
 
     def health(self):
@@ -100,6 +200,14 @@ class CommandCenterService:
             events.append({"id": event_id, **event})
         return events
 
+    def github_webhook(self, raw_body, headers):
+        return handle_github_webhook(
+            raw_body,
+            headers,
+            self.redis_client,
+            secret=self.webhook_secret,
+        )
+
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -164,6 +272,38 @@ class _Handler(BaseHTTPRequestHandler):
                 },
             )
 
+    def do_POST(self):
+        if urlparse(self.path).path != "/webhooks/github":
+            self._send_json(404, {"error": "not_found"})
+            return
+        content_length = self.headers.get("Content-Length")
+        if content_length is None or not content_length.isdecimal():
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        length = int(content_length)
+        if length > WEBHOOK_BODY_LIMIT:
+            self._send_json(413, {"error": "payload_too_large"})
+            return
+        raw_body = self.rfile.read(length)
+        if len(raw_body) != length:
+            self._send_json(400, {"error": "incomplete_body"})
+            return
+        try:
+            status, response = self.server.service.github_webhook(
+                raw_body,
+                self.headers,
+            )
+        except RedisError as exc:
+            self._send_json(
+                503,
+                {
+                    "error": "webhook_queue_unavailable",
+                    "detail": type(exc).__name__,
+                },
+            )
+            return
+        self._send_json(status, response)
+
     def _send_dashboard(self):
         content = DASHBOARD_PATH.read_bytes()
         self.send_response(200)
@@ -222,7 +362,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
 
-def create_server(host=None, port=None, redis_client=None, database_url=None):
+def create_server(
+    host=None,
+    port=None,
+    redis_client=None,
+    database_url=None,
+    webhook_secret=None,
+):
     if redis_client is None:
         from redis import Redis
 
@@ -231,7 +377,11 @@ def create_server(host=None, port=None, redis_client=None, database_url=None):
             decode_responses=True,
         )
     redis_client.ping()
-    service = CommandCenterService(redis_client, database_url=database_url)
+    service = CommandCenterService(
+        redis_client,
+        database_url=database_url,
+        webhook_secret=webhook_secret,
+    )
     return _Server(
         (
             (

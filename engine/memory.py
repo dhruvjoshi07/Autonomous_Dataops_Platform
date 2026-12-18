@@ -13,6 +13,7 @@ EMBEDDING_DIMENSIONS = 384
 DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_SIMILARITY_THRESHOLD = 0.92
 DEFAULT_LOCK_TTL_SECONDS = 300
+FINGERPRINT_PREFIX_PATTERN = re.compile(r"^[0-9a-f]{8,64}$")
 
 RELEASE_LOCK_SCRIPT = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -199,6 +200,33 @@ class DataOpsMemory:
                 "patch_code": row[1],
                 "similarity": round(float(row[2]), 4),
             }
+        finally:
+            connection.close()
+
+    def find_fingerprints_by_prefix(self, prefix):
+        if (
+            not isinstance(prefix, str)
+            or not FINGERPRINT_PREFIX_PATTERN.fullmatch(prefix)
+        ):
+            raise ValueError(
+                "Fingerprint prefix must contain 8 to 64 lowercase hex characters"
+            )
+        connection = psycopg2.connect(
+            self.database_url,
+            connect_timeout=3,
+        )
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT fingerprint
+                    FROM error_memory
+                    WHERE fingerprint LIKE %s
+                    LIMIT 2
+                    """,
+                    (f"{prefix}%",),
+                )
+                return [row[0] for row in cursor.fetchall()]
         finally:
             connection.close()
 

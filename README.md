@@ -182,6 +182,28 @@ python -m command_center.server
 
 Open <http://127.0.0.1:8765> in your browser.
 
+## Phase 7B: GitHub Merge Webhook & Automatic Replay
+
+The Command Center accepts signed GitHub `pull_request` webhooks at
+`POST /webhooks/github`. When a `fix/auto-heal-<fingerprint-prefix>` pull
+request is merged, it queues an `auto_replay_requests` message. The listener
+resolves the prefix against saved fixes and pending replay keys, then invokes
+the existing idempotent Iceberg `MERGE INTO` replay worker. Replay completion
+or failure is visible in Command Center telemetry.
+
+Set a private `GITHUB_WEBHOOK_SECRET` value in the local, git-ignored `.env`
+and run the listener alongside the Command Center:
+
+```powershell
+& D:\ADP_Spark\venv_phase3\Scripts\Activate.ps1
+python -m worker.auto_replay_listener
+```
+
+Configure the GitHub webhook to send `pull_request` events to
+`https://<your-secure-tunnel>/webhooks/github` with that same secret. Keep the
+local Command Center bound to `127.0.0.1`; expose it only through a secured
+tunnel when receiving real GitHub deliveries.
+
 ## Live Autonomous Healing Proof
 [autonomous-dataops-command-center-demo.webm](https://github.com/user-attachments/assets/60555d8a-59cb-4970-b523-f97529d2a797)
 
